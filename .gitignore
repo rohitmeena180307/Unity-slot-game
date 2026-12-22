@@ -136,3 +136,11 @@ crashlytics-build.properties
 
 # Auto-generated cache in Assets folder
 /[Aa]ssets/[Ss]ceneDependencyCache*
+# Allow WebGL submission build
+!Build/
+!Build/WebGL/
+!Build/WebGL/**
+
+# Local editor and agent files
+.vscode/
+AGENTS.md
