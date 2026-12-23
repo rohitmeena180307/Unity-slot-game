@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using SlotMachine.Data;
+using UnityEngine;
 
 namespace SlotMachine.Economy
 {
@@ -31,9 +32,34 @@ namespace SlotMachine.Economy
         public SymbolData WinningSymbol { get; }
 
         /// <summary>
-        /// Gets the total credit payout awarded for the line win.
+        /// Gets a value indicating whether this win came from a Cherry partial-pay rule.
+        /// </summary>
+        public bool IsPartialPay { get; }
+
+        /// <summary>
+        /// Gets a value indicating whether all 3 landed symbols naturally shared <c>IsWild == true</c>.
+        /// </summary>
+        public bool IsJackpotWin { get; }
+
+        /// <summary>
+        /// Gets the line or partial-pay payout before any progressive jackpot bonus is added.
+        /// </summary>
+        public int BasePayout { get; }
+
+        /// <summary>
+        /// Gets the progressive mini-jackpot payout awarded on top of <see cref="BasePayout"/>.
+        /// </summary>
+        public int JackpotPayout { get; }
+
+        /// <summary>
+        /// Gets the total credit payout awarded (<see cref="BasePayout"/> + <see cref="JackpotPayout"/>).
         /// </summary>
         public int PayoutAmount { get; }
+
+        /// <summary>
+        /// Alias for <see cref="PayoutAmount"/> returning the total credit payout credited.
+        /// </summary>
+        public int Payout => PayoutAmount;
 
         /// <summary>
         /// Gets a human-readable summary describing the spin result.
@@ -41,7 +67,7 @@ namespace SlotMachine.Economy
         public string WinDescription { get; }
 
         /// <summary>
-        /// Initializes a new instance of <see cref="SpinResult"/>.
+        /// Backward-compatible constructor initializing a standard <see cref="SpinResult"/>.
         /// </summary>
         public SpinResult(
             bool isWin,
@@ -50,13 +76,74 @@ namespace SlotMachine.Economy
             SymbolData winningSymbol,
             int payoutAmount,
             string winDescription)
+            : this(
+                isWin,
+                isWildWin,
+                triggeredBonus,
+                winningSymbol,
+                payoutAmount,
+                winDescription,
+                isPartialPay: false,
+                isJackpotWin: false,
+                basePayout: payoutAmount,
+                jackpotPayout: 0)
+        {
+        }
+
+        /// <summary>
+        /// Initializes a new instance of <see cref="SpinResult"/> with partial-pay and jackpot details.
+        /// </summary>
+        public SpinResult(
+            bool isWin,
+            bool isWildWin,
+            bool triggeredBonus,
+            SymbolData winningSymbol,
+            int payoutAmount,
+            string winDescription,
+            bool isPartialPay,
+            bool isJackpotWin,
+            int basePayout,
+            int jackpotPayout)
         {
             IsWin = isWin;
             IsWildWin = isWildWin;
             TriggeredBonus = triggeredBonus;
             WinningSymbol = winningSymbol;
-            PayoutAmount = payoutAmount;
+            IsPartialPay = isPartialPay;
+            IsJackpotWin = isJackpotWin;
+            BasePayout = Math.Max(0, basePayout);
+            JackpotPayout = Math.Max(0, jackpotPayout);
+            long total = (long)BasePayout + JackpotPayout;
+            PayoutAmount = payoutAmount > 0 && JackpotPayout == 0 && BasePayout == payoutAmount
+                ? payoutAmount
+                : (total > int.MaxValue ? int.MaxValue : (int)total);
             WinDescription = winDescription ?? string.Empty;
+        }
+
+        /// <summary>
+        /// Returns a copy of this result with the claimed progressive jackpot amount attached.
+        /// </summary>
+        /// <param name="jackpotAmount">Claimed jackpot credits (clamped to &gt;= 0).</param>
+        public SpinResult WithJackpotPayout(int jackpotAmount)
+        {
+            int safeJackpot = Math.Max(0, jackpotAmount);
+            long combined = (long)BasePayout + safeJackpot;
+            int total = combined > int.MaxValue ? int.MaxValue : (int)combined;
+            string description = safeJackpot > 0
+                ? $"{WinDescription} JACKPOT +{safeJackpot:N0}!"
+                : WinDescription;
+
+            return new SpinResult(
+                isWin: true,
+                isWildWin: IsWildWin,
+                triggeredBonus: TriggeredBonus,
+                winningSymbol: WinningSymbol,
+                payoutAmount: total,
+                winDescription: description,
+                isPartialPay: false,
+                isJackpotWin: true,
+                basePayout: BasePayout,
+                jackpotPayout: safeJackpot);
         }
     }
 
@@ -66,15 +153,32 @@ namespace SlotMachine.Economy
     public sealed class PayoutEvaluator
     {
         private const int RequiredReelCount = 3;
-        private const int BonusScatterThreshold = 2;
+        private const int BonusScatterThreshold = 3;
+        private const string Lucky7SymbolId = "sym_lucky7";
 
         /// <summary>
-        /// Evaluates the 3 landed reel symbols against the wagered bet.
+        /// Evaluates the 3 landed reel symbols. Only an exact 3-of-a-kind match awards a payout.
         /// </summary>
-        /// <param name="landedSymbols">Exactly 3 non-null symbols representing the landed payline.</param>
-        /// <param name="currentBet">The wager placed on the spin. Must be non-negative.</param>
-        /// <returns>A <see cref="SpinResult"/> describing line wins, Wild usage, bonus triggers, and payout.</returns>
         public SpinResult Evaluate(IReadOnlyList<SymbolData> landedSymbols, int currentBet)
+        {
+            return Evaluate(
+                landedSymbols,
+                currentBet,
+                enableCherryPartialPay: false,
+                twoCherryMultiplier: 0f,
+                oneCherryLeftReelMultiplier: 0f);
+        }
+
+        /// <summary>
+        /// Evaluates the 3 landed reel symbols. Only an exact 3-of-a-kind match awards a payout.
+        /// Partial-pay parameters are kept only for signature compatibility and are ignored.
+        /// </summary>
+        public SpinResult Evaluate(
+            IReadOnlyList<SymbolData> landedSymbols,
+            int currentBet,
+            bool enableCherryPartialPay,
+            float twoCherryMultiplier = 0f,
+            float oneCherryLeftReelMultiplier = 0f)
         {
             if (landedSymbols == null)
             {
@@ -93,101 +197,58 @@ namespace SlotMachine.Economy
                 throw new ArgumentOutOfRangeException(nameof(currentBet), currentBet, "Current bet cannot be negative.");
             }
 
-            int scatterCount = 0;
-            int wildCount = 0;
-            SymbolData targetNonWild = null;
-            SymbolData bestWild = null;
-            bool allNonWildsMatch = true;
-
             for (int i = 0; i < RequiredReelCount; i++)
             {
-                SymbolData symbol = landedSymbols[i];
-                if (symbol == null)
+                if (landedSymbols[i] == null)
                 {
                     throw new ArgumentException($"Landed symbol at index {i} is null.", nameof(landedSymbols));
                 }
-
-                // Bonus scatter detection runs independently of line-match evaluation.
-                if (symbol.IsBonusScatter)
-                {
-                    scatterCount++;
-                }
-
-                if (symbol.IsWild)
-                {
-                    wildCount++;
-                    if (bestWild == null || symbol.ThreeOfAKindMultiplier > bestWild.ThreeOfAKindMultiplier)
-                    {
-                        bestWild = symbol;
-                    }
-                }
-                else if (targetNonWild == null)
-                {
-                    targetNonWild = symbol;
-                }
-                else if (!AreSameSymbol(targetNonWild, symbol))
-                {
-                    allNonWildsMatch = false;
-                }
             }
 
-            bool triggeredBonus = scatterCount >= BonusScatterThreshold;
+            SymbolData first = landedSymbols[0];
+            bool allMatch = AreSameSymbol(first, landedSymbols[1]) && AreSameSymbol(first, landedSymbols[2]);
 
-            // Case 1: All 3 symbols are Wild -> pay using the Wild symbol's own multiplier.
-            if (targetNonWild == null)
+            if (!allMatch)
             {
-                int payout = CalculatePayout(currentBet, bestWild.ThreeOfAKindMultiplier);
-                string description = $"Triple WILD! 3x {GetSymbolLabel(bestWild)} pays {payout}.";
-                if (triggeredBonus)
-                {
-                    description += $" Bonus Triggered! ({scatterCount} Scatters)";
-                }
-
                 return new SpinResult(
-                    isWin: true,
-                    isWildWin: true,
-                    triggeredBonus: triggeredBonus,
-                    winningSymbol: bestWild,
-                    payoutAmount: payout,
-                    winDescription: description);
+                    isWin: false,
+                    isWildWin: false,
+                    triggeredBonus: false,
+                    winningSymbol: null,
+                    payoutAmount: 0,
+                    winDescription: "No win. Try again!",
+                    isPartialPay: false,
+                    isJackpotWin: false,
+                    basePayout: 0,
+                    jackpotPayout: 0);
             }
 
-            // Case 2: All non-Wild symbols match; any Wilds substitute to complete the 3-of-a-kind.
-            if (allNonWildsMatch)
+            int payout = CalculatePayout(currentBet, first.ThreeOfAKindMultiplier);
+            bool triggeredBonus = first.IsBonusScatter;
+            bool isJackpot = first.IsWild ||
+                string.Equals(first.SymbolId, Lucky7SymbolId, StringComparison.OrdinalIgnoreCase);
+
+            string symbolLabel = GetSymbolLabel(first);
+            string description = isJackpot
+                ? $"JACKPOT! 3x {symbolLabel} pays {payout}."
+                : $"3-of-a-Kind! {symbolLabel} pays {payout}.";
+
+            if (triggeredBonus)
             {
-                bool isWildWin = wildCount > 0;
-                int payout = CalculatePayout(currentBet, targetNonWild.ThreeOfAKindMultiplier);
-                string symbolLabel = GetSymbolLabel(targetNonWild);
-                string description = isWildWin
-                    ? $"WILD 3-of-a-Kind! {symbolLabel} pays {payout}."
-                    : $"3-of-a-Kind! {symbolLabel} pays {payout}.";
-
-                if (triggeredBonus)
-                {
-                    description += $" Bonus Triggered! ({scatterCount} Scatters)";
-                }
-
-                return new SpinResult(
-                    isWin: true,
-                    isWildWin: isWildWin,
-                    triggeredBonus: triggeredBonus,
-                    winningSymbol: targetNonWild,
-                    payoutAmount: payout,
-                    winDescription: description);
+                description += $" Bonus Triggered! ({BonusScatterThreshold}x Bonus)";
             }
-
-            // Case 3: No 3-of-a-kind match (a bonus scatter can still be triggered).
-            string lossDescription = triggeredBonus
-                ? $"Bonus Triggered! ({scatterCount} Scatters)"
-                : "No win. Try again!";
 
             return new SpinResult(
-                isWin: false,
+                isWin: true,
                 isWildWin: false,
                 triggeredBonus: triggeredBonus,
-                winningSymbol: null,
-                payoutAmount: 0,
-                winDescription: lossDescription);
+                winningSymbol: first,
+                payoutAmount: payout,
+                winDescription: description,
+                isPartialPay: false,
+                isJackpotWin: isJackpot,
+                basePayout: payout,
+                jackpotPayout: 0);
         }
 
         private static bool AreSameSymbol(SymbolData first, SymbolData second)
