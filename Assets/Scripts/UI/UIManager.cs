@@ -28,6 +28,9 @@ namespace SlotMachine.UI
         [Tooltip("Reusable modal popup controller for Out-of-Credits and Paytable dialogs.")]
         [SerializeField] private PopupController popupController = null;
 
+        [Tooltip("Dedicated celebration popup for Jackpot, Free Spins Unlocked, and Big Win spins.")]
+        [SerializeField] private CelebrationPopupController celebrationPopup = null;
+
         [Header("HUD Text Fields")]
         [Tooltip("Displays the player's current credit balance.")]
         [SerializeField] private TMP_Text balanceText = null;
@@ -50,6 +53,12 @@ namespace SlotMachine.UI
         [Tooltip("Label inside the Mute toggle button.")]
         [SerializeField] private TMP_Text muteButtonLabel = null;
 
+        [Tooltip("Displays the live progressive mini-jackpot pool value.")]
+        [SerializeField] private TMP_Text jackpotValueText = null;
+
+        [Tooltip("Optional floating '+X' text that rises and fades above the center payline on wins.")]
+        [SerializeField] private TMP_Text floatingWinText = null;
+
         [Header("HUD Buttons")]
         [SerializeField] private Button spinButton = null;
         [SerializeField] private Button betUpButton = null;
@@ -57,10 +66,25 @@ namespace SlotMachine.UI
         [SerializeField] private Button autoSpinButton = null;
         [SerializeField] private Button paytableButton = null;
         [SerializeField] private Button muteButton = null;
+        [SerializeField] private Button leverButton = null;
+        [SerializeField] private Button statsButton = null;
 
         [Header("Visual Feedback & Tuning")]
         [Tooltip("Optional Image highlighting the center payline on wins (e.g., slot_machine_Middle_box).")]
         [SerializeField] private Image middlePaylineHighlight = null;
+
+        [Tooltip("Optional Transform of the Jackpot banner punched subtly when the pool increases.")]
+        [SerializeField] private RectTransform jackpotBannerTransform = null;
+
+        [Tooltip("Optional hollow glowing border shown around Reel 2 during near-miss anticipation.")]
+        [SerializeField] private GameObject reel2AnticipationGlow = null;
+
+        [Tooltip("Optional CanvasGroup on reel2AnticipationGlow used to pulse alpha aggressively.")]
+        [SerializeField] private CanvasGroup reel2AnticipationCanvasGroup = null;
+
+        [Tooltip("Free spins reward count shown on the Bonus celebration popup.")]
+        [Min(0)]
+        [SerializeField] private int freeSpinsRewardCountDisplay = 3;
 
         [Tooltip("Pulse speed (radians/sec) used when flashing middlePaylineHighlight on wins.")]
         [Min(0.1f)]
@@ -83,9 +107,33 @@ namespace SlotMachine.UI
         private bool paylineColorCached;
         private Coroutine paylinePulseCoroutine;
 
+        private int displayedJackpot;
+        private Vector3 jackpotBaseScale = Vector3.one;
+        private bool jackpotScaleCached;
+        private Coroutine jackpotPunchCoroutine;
+
+        private Coroutine anticipationPulseCoroutine;
+
+        private Vector2 floatingWinBasePos;
+        private Color floatingWinBaseColor = Color.white;
+        private bool floatingWinCached;
+        private Coroutine floatingWinCoroutine;
+
         private void Awake()
         {
             CachePaylineColors();
+            CacheJackpotScale();
+            CacheFloatingWinState();
+
+            if (reel2AnticipationCanvasGroup == null && reel2AnticipationGlow != null)
+            {
+                reel2AnticipationCanvasGroup = reel2AnticipationGlow.GetComponent<CanvasGroup>();
+            }
+        }
+
+        private void Update()
+        {
+            HandleKeyboardShortcuts();
         }
 
         private void OnEnable()
@@ -105,6 +153,9 @@ namespace SlotMachine.UI
             UnsubscribeFromEvents();
             StopBalanceRollAndSnap();
             StopPaylinePulseAndRestore();
+            StopJackpotPunchAndRestore();
+            StopAnticipationGlowImmediate();
+            StopFloatingWinImmediate();
         }
 
         private void OnValidate()
@@ -156,6 +207,16 @@ namespace SlotMachine.UI
             {
                 muteButton.onClick.AddListener(HandleMuteClicked);
             }
+
+            if (leverButton != null)
+            {
+                leverButton.onClick.AddListener(HandleLeverClicked);
+            }
+
+            if (statsButton != null)
+            {
+                statsButton.onClick.AddListener(HandleStatsClicked);
+            }
         }
 
         private void UnregisterButtonListeners()
@@ -189,6 +250,16 @@ namespace SlotMachine.UI
             {
                 muteButton.onClick.RemoveListener(HandleMuteClicked);
             }
+
+            if (leverButton != null)
+            {
+                leverButton.onClick.RemoveListener(HandleLeverClicked);
+            }
+
+            if (statsButton != null)
+            {
+                statsButton.onClick.RemoveListener(HandleStatsClicked);
+            }
         }
 
         private void SubscribeToEvents()
@@ -202,6 +273,9 @@ namespace SlotMachine.UI
                 slotMachineManager.OnFreeSpinsChanged += HandleFreeSpinsChanged;
                 slotMachineManager.OnAutoSpinChanged += HandleAutoSpinChanged;
                 slotMachineManager.OnInsufficientFunds += HandleInsufficientFunds;
+                slotMachineManager.OnJackpotChanged += HandleJackpotChanged;
+                slotMachineManager.OnAnticipationChanged += HandleAnticipationChanged;
+                slotMachineManager.OnCelebrationTriggered += HandleCelebrationTriggered;
             }
 
             if (audioManager != null)
@@ -212,6 +286,11 @@ namespace SlotMachine.UI
             if (popupController != null)
             {
                 popupController.OnVisibilityChanged += HandlePopupVisibilityChanged;
+            }
+
+            if (celebrationPopup != null)
+            {
+                celebrationPopup.OnVisibilityChanged += HandlePopupVisibilityChanged;
             }
         }
 
@@ -226,6 +305,9 @@ namespace SlotMachine.UI
                 slotMachineManager.OnFreeSpinsChanged -= HandleFreeSpinsChanged;
                 slotMachineManager.OnAutoSpinChanged -= HandleAutoSpinChanged;
                 slotMachineManager.OnInsufficientFunds -= HandleInsufficientFunds;
+                slotMachineManager.OnJackpotChanged -= HandleJackpotChanged;
+                slotMachineManager.OnAnticipationChanged -= HandleAnticipationChanged;
+                slotMachineManager.OnCelebrationTriggered -= HandleCelebrationTriggered;
             }
 
             if (audioManager != null)
@@ -237,6 +319,11 @@ namespace SlotMachine.UI
             {
                 popupController.OnVisibilityChanged -= HandlePopupVisibilityChanged;
             }
+
+            if (celebrationPopup != null)
+            {
+                celebrationPopup.OnVisibilityChanged -= HandlePopupVisibilityChanged;
+            }
         }
 
         private void SyncInitialHudState()
@@ -247,6 +334,8 @@ namespace SlotMachine.UI
                 targetBalance = displayedBalance;
                 SetBalanceText(displayedBalance);
                 SetBetText(slotMachineManager.CurrentBet);
+                displayedJackpot = slotMachineManager.JackpotPool;
+                SetJackpotText(displayedJackpot);
                 HandleFreeSpinsChanged(slotMachineManager.FreeSpinsRemaining);
                 HandleAutoSpinChanged(slotMachineManager.IsAutoSpinActive);
                 UpdateButtonInteractability(slotMachineManager.CurrentState);
@@ -264,6 +353,8 @@ namespace SlotMachine.UI
 
             HandleMuteChanged(audioManager != null && audioManager.IsMuted);
             SetPaylineHighlightActive(false);
+            StopAnticipationGlowImmediate();
+            StopFloatingWinImmediate();
         }
 
         // --- Button Handlers ---
@@ -320,8 +411,62 @@ namespace SlotMachine.UI
                 return;
             }
 
-            string paytableBody = BuildPaytableText(slotMachineManager.Symbols);
+            string paytableBody = BuildPaytableText(slotMachineManager);
             popupController.ShowInfo("Paytable", paytableBody);
+        }
+
+        private void HandleLeverClicked()
+        {
+            // Do not play button click here; SlotMachineManager already triggers audioManager.PlayLeverPull().
+            if (slotMachineManager != null)
+            {
+                slotMachineManager.RequestSpin();
+            }
+        }
+
+        private void HandleStatsClicked()
+        {
+            if (audioManager != null)
+            {
+                audioManager.PlayButtonClick();
+            }
+
+            if (popupController == null || slotMachineManager == null || slotMachineManager.SessionStats == null)
+            {
+                return;
+            }
+
+            string summary = slotMachineManager.SessionStats.FormatSummaryReport();
+            popupController.ShowConfirmation(
+                "SESSION STATS",
+                summary,
+                onYes: null,
+                onNo: OpenResetConfirmPopup,
+                yesLabel: "CLOSE",
+                noLabel: "RESET");
+        }
+
+        private void OpenResetConfirmPopup()
+        {
+            if (popupController == null || slotMachineManager == null)
+            {
+                return;
+            }
+
+            popupController.ShowConfirmation(
+                "RESET PROGRESS",
+                "Reset balance, jackpot, and saved stats back to default?",
+                onYes: () =>
+                {
+                    slotMachineManager.ResetProgress();
+                    if (statusText != null)
+                    {
+                        statusText.text = "PROGRESS RESET";
+                    }
+                },
+                onNo: null,
+                yesLabel: "RESET",
+                noLabel: "CANCEL");
         }
 
         private void HandleMuteClicked()
@@ -350,6 +495,7 @@ namespace SlotMachine.UI
             if (newState == GameState.Spinning)
             {
                 SetPaylineHighlightActive(false);
+                StopFloatingWinImmediate();
 
                 if (winText != null)
                 {
@@ -404,7 +550,7 @@ namespace SlotMachine.UI
         {
             if (winText != null)
             {
-                winText.text = result.IsWin ? result.PayoutAmount.ToString("N0") : "0";
+                winText.text = result.IsWin ? result.Payout.ToString("N0") : "0";
             }
 
             if (statusText != null)
@@ -419,6 +565,87 @@ namespace SlotMachine.UI
             }
 
             SetPaylineHighlightActive(result.IsWin);
+
+            if (result.IsWin && result.Payout > 0)
+            {
+                ShowFloatingWin(result.Payout, result.IsPartialPay);
+            }
+        }
+
+        private void HandleJackpotChanged(int newPool)
+        {
+            bool increased = newPool > displayedJackpot;
+            displayedJackpot = newPool;
+            SetJackpotText(newPool);
+
+            if (increased && jackpotBannerTransform != null && isActiveAndEnabled)
+            {
+                if (jackpotPunchCoroutine != null)
+                {
+                    StopCoroutine(jackpotPunchCoroutine);
+                }
+
+                jackpotPunchCoroutine = StartCoroutine(JackpotPunchRoutine());
+            }
+        }
+
+        private void HandleAnticipationChanged(bool active)
+        {
+            if (anticipationPulseCoroutine != null)
+            {
+                StopCoroutine(anticipationPulseCoroutine);
+                anticipationPulseCoroutine = null;
+            }
+
+            if (reel2AnticipationGlow == null)
+            {
+                return;
+            }
+
+            reel2AnticipationGlow.SetActive(active);
+            if (active)
+            {
+                if (reel2AnticipationCanvasGroup == null)
+                {
+                    reel2AnticipationCanvasGroup = reel2AnticipationGlow.GetComponent<CanvasGroup>();
+                }
+
+                if (reel2AnticipationCanvasGroup != null)
+                {
+                    float intensity = slotMachineManager != null ? slotMachineManager.CurrentAnticipationIntensity : 0.7f;
+                    reel2AnticipationCanvasGroup.alpha = Mathf.Lerp(0.62f, 1f, intensity);
+                }
+
+                if (isActiveAndEnabled)
+                {
+                    float intensity = slotMachineManager != null ? slotMachineManager.CurrentAnticipationIntensity : 0.7f;
+                    anticipationPulseCoroutine = StartCoroutine(AnticipationPulseRoutine(intensity));
+                }
+            }
+            else if (reel2AnticipationCanvasGroup != null)
+            {
+                reel2AnticipationCanvasGroup.alpha = 0f;
+            }
+        }
+
+        private void HandleCelebrationTriggered(SpinResult result)
+        {
+            if (statusText != null)
+            {
+                if (result.IsJackpotWin)
+                {
+                    statusText.text = $"JACKPOT! WON {result.Payout:N0}!";
+                }
+                else if (result.TriggeredBonus)
+                {
+                    statusText.text = $"FREE SPINS UNLOCKED! (+{freeSpinsRewardCountDisplay})";
+                }
+            }
+
+            if (celebrationPopup != null)
+            {
+                celebrationPopup.ShowCelebration(result, freeSpinsRewardCountDisplay);
+            }
         }
 
         private void HandleFreeSpinsChanged(int remaining)
@@ -464,9 +691,56 @@ namespace SlotMachine.UI
 
         private void HandlePopupVisibilityChanged(bool isOpen)
         {
+            // Combine both modal overlays so closing one never clears the pause state of the other.
             if (slotMachineManager != null)
             {
-                slotMachineManager.SetPopupOpen(isOpen);
+                bool isAnyModalOpen = (popupController != null && popupController.IsOpen) ||
+                                      (celebrationPopup != null && celebrationPopup.IsOpen);
+                slotMachineManager.SetPopupOpen(isAnyModalOpen);
+            }
+        }
+
+        private void HandleKeyboardShortcuts()
+        {
+            if (slotMachineManager == null)
+            {
+                return;
+            }
+
+            bool celebrationOpen = celebrationPopup != null && celebrationPopup.IsOpen;
+            bool infoOpen = popupController != null && popupController.IsOpen;
+
+            if (Input.GetKeyDown(KeyCode.Space))
+            {
+                if (celebrationOpen)
+                {
+                    if (celebrationPopup.CanDismiss)
+                    {
+                        celebrationPopup.Hide();
+                    }
+                }
+                else if (!infoOpen && slotMachineManager.IsAnticipationActive)
+                {
+                    slotMachineManager.RequestSkipAnticipation();
+                }
+                else if (!infoOpen && slotMachineManager.CurrentState == GameState.Idle)
+                {
+                    slotMachineManager.RequestSpin();
+                }
+            }
+            else if (Input.GetKeyDown(KeyCode.Escape))
+            {
+                if (celebrationOpen)
+                {
+                    if (celebrationPopup.CanDismiss)
+                    {
+                        celebrationPopup.Hide();
+                    }
+                }
+                else if (infoOpen)
+                {
+                    popupController.Hide();
+                }
             }
         }
 
@@ -483,6 +757,11 @@ namespace SlotMachine.UI
                 spinButton.interactable = isIdle;
             }
 
+            if (leverButton != null)
+            {
+                leverButton.interactable = isIdle;
+            }
+
             if (betUpButton != null)
             {
                 betUpButton.interactable = isIdle && canIncrease;
@@ -496,6 +775,11 @@ namespace SlotMachine.UI
             if (paytableButton != null)
             {
                 paytableButton.interactable = isIdle;
+            }
+
+            if (statsButton != null)
+            {
+                statsButton.interactable = isIdle;
             }
 
             // Keep Auto-Spin clickable during spins so players can cancel mid-spin; Mute is always available.
@@ -517,7 +801,8 @@ namespace SlotMachine.UI
 
             while (elapsed < balanceRollDuration)
             {
-                elapsed += Time.deltaTime;
+                // Use unscaledDeltaTime so balance rolls visibly even behind celebration/modal popups.
+                elapsed += Time.unscaledDeltaTime;
                 float u = Mathf.Clamp01(elapsed / balanceRollDuration);
                 // Cubic ease-out makes the rolling counter decelerate crisply into the final total.
                 float eased = 1f - Mathf.Pow(1f - u, 3f);
@@ -619,8 +904,181 @@ namespace SlotMachine.UI
             }
         }
 
-        private static string BuildPaytableText(IReadOnlyList<SymbolData> symbolList)
+        private void SetJackpotText(int value)
         {
+            if (jackpotValueText != null)
+            {
+                jackpotValueText.text = value.ToString("N0");
+            }
+        }
+
+        private void CacheJackpotScale()
+        {
+            if (!jackpotScaleCached && jackpotBannerTransform != null)
+            {
+                jackpotBaseScale = jackpotBannerTransform.localScale;
+                jackpotScaleCached = true;
+            }
+        }
+
+        private IEnumerator JackpotPunchRoutine()
+        {
+            CacheJackpotScale();
+            const float duration = 0.22f;
+            float elapsed = 0f;
+
+            while (elapsed < duration)
+            {
+                elapsed += Time.unscaledDeltaTime;
+                float u = Mathf.Clamp01(elapsed / duration);
+                float bump = Mathf.Sin(u * Mathf.PI) * 0.08f;
+                if (jackpotBannerTransform != null)
+                {
+                    jackpotBannerTransform.localScale = jackpotBaseScale * (1f + bump);
+                }
+
+                yield return null;
+            }
+
+            if (jackpotBannerTransform != null)
+            {
+                jackpotBannerTransform.localScale = jackpotBaseScale;
+            }
+
+            jackpotPunchCoroutine = null;
+        }
+
+        private void StopJackpotPunchAndRestore()
+        {
+            if (jackpotPunchCoroutine != null)
+            {
+                StopCoroutine(jackpotPunchCoroutine);
+                jackpotPunchCoroutine = null;
+            }
+
+            if (jackpotScaleCached && jackpotBannerTransform != null)
+            {
+                jackpotBannerTransform.localScale = jackpotBaseScale;
+            }
+        }
+
+        private IEnumerator AnticipationPulseRoutine(float intensity)
+        {
+            float clamped = Mathf.Clamp01(intensity);
+            float pulseSpeed = Mathf.Lerp(9f, 22f, clamped);
+            float minAlpha = Mathf.Lerp(0.18f, 0.38f, clamped);
+            float peakAlpha = Mathf.Lerp(0.62f, 1f, clamped);
+            float elapsed = 0f;
+
+            while (true)
+            {
+                elapsed += Time.unscaledDeltaTime;
+                float t = 0.5f - 0.5f * Mathf.Cos(elapsed * pulseSpeed);
+                if (reel2AnticipationCanvasGroup != null)
+                {
+                    reel2AnticipationCanvasGroup.alpha = Mathf.Lerp(minAlpha, peakAlpha, t);
+                }
+
+                yield return null;
+            }
+        }
+
+        private void StopAnticipationGlowImmediate()
+        {
+            if (anticipationPulseCoroutine != null)
+            {
+                StopCoroutine(anticipationPulseCoroutine);
+                anticipationPulseCoroutine = null;
+            }
+
+            if (reel2AnticipationCanvasGroup != null)
+            {
+                reel2AnticipationCanvasGroup.alpha = 0f;
+            }
+
+            if (reel2AnticipationGlow != null)
+            {
+                reel2AnticipationGlow.SetActive(false);
+            }
+        }
+
+        private void CacheFloatingWinState()
+        {
+            if (!floatingWinCached && floatingWinText != null)
+            {
+                floatingWinBasePos = floatingWinText.rectTransform.anchoredPosition;
+                floatingWinBaseColor = floatingWinText.color;
+                floatingWinCached = true;
+            }
+        }
+
+        private void ShowFloatingWin(int payout, bool isPartialPay)
+        {
+            if (floatingWinText == null || !isActiveAndEnabled)
+            {
+                return;
+            }
+
+            CacheFloatingWinState();
+            if (floatingWinCoroutine != null)
+            {
+                StopCoroutine(floatingWinCoroutine);
+            }
+
+            floatingWinText.text = $"+{payout:N0}";
+            floatingWinText.color = isPartialPay
+                ? new Color(1f, 0.86f, 0.45f, 1f)
+                : new Color(0.5f, 1f, 0.62f, 1f);
+            floatingWinText.rectTransform.anchoredPosition = floatingWinBasePos;
+            floatingWinText.gameObject.SetActive(true);
+            floatingWinCoroutine = StartCoroutine(FloatingWinRoutine(floatingWinText.color));
+        }
+
+        private IEnumerator FloatingWinRoutine(Color startColor)
+        {
+            const float duration = 0.95f;
+            float elapsed = 0f;
+
+            while (elapsed < duration)
+            {
+                elapsed += Time.deltaTime;
+                float u = Mathf.Clamp01(elapsed / duration);
+                float rise = (1f - (1f - u) * (1f - u)) * 58f;
+                float alpha = u > 0.55f ? Mathf.Clamp01(1f - (u - 0.55f) / 0.45f) : 1f;
+
+                floatingWinText.rectTransform.anchoredPosition = floatingWinBasePos + new Vector2(0f, rise);
+                Color c = startColor;
+                c.a = alpha;
+                floatingWinText.color = c;
+                yield return null;
+            }
+
+            StopFloatingWinImmediate();
+        }
+
+        private void StopFloatingWinImmediate()
+        {
+            if (floatingWinCoroutine != null)
+            {
+                StopCoroutine(floatingWinCoroutine);
+                floatingWinCoroutine = null;
+            }
+
+            if (floatingWinText != null)
+            {
+                if (floatingWinCached)
+                {
+                    floatingWinText.rectTransform.anchoredPosition = floatingWinBasePos;
+                    floatingWinText.color = floatingWinBaseColor;
+                }
+
+                floatingWinText.gameObject.SetActive(false);
+            }
+        }
+
+        private static string BuildPaytableText(SlotMachineManager manager)
+        {
+            IReadOnlyList<SymbolData> symbolList = manager != null ? manager.Symbols : null;
             if (symbolList == null || symbolList.Count == 0)
             {
                 return "No symbols configured.";
@@ -660,11 +1118,25 @@ namespace SlotMachine.UI
                 }
             }
 
+            if (manager.EnableCherryPartialPay)
+            {
+                if (manager.TwoCherryMultiplier > 0f)
+                {
+                    sb.AppendLine();
+                    sb.Append($"2x Cherry (center line): {manager.TwoCherryMultiplier:0.#}x Bet (partial refund)");
+                }
+
+                if (manager.OneCherryLeftReelMultiplier > 0f)
+                {
+                    sb.AppendLine();
+                    sb.Append($"Left-Reel Cherry: {manager.OneCherryLeftReelMultiplier:0.#}x Bet (partial refund)");
+                }
+            }
+
             sb.AppendLine();
-            sb.AppendLine();
-            sb.Append("Match all 3 symbols to win.\n");
-            sb.Append("WILD substitutes for any symbol.\n");
-            sb.Append("2+ BONUS symbols award Free Spins.");
+            sb.Append($"3x Lucky 7: {manager.CurrentJackpotSharePercent:0.#}% of Jackpot ({manager.JackpotPool:N0}) (Max Bet = 100%)\n");
+            sb.Append("CENTER PAYLINE ONLY — 3 matching symbols required to win.\n");
+            sb.Append("3x Triple BAR (center line): +3 Free Spins.");
             return sb.ToString();
         }
     }
