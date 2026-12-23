@@ -141,6 +141,5 @@ crashlytics-build.properties
 !Build/WebGL/
 !Build/WebGL/**
 
-# Local editor and agent files
+# Local editor files
 .vscode/
-AGENTS.md
