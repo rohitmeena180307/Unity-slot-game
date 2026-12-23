@@ -9,7 +9,6 @@ namespace SlotMachine.UI
     /// <summary>
     /// Reusable modal popup controller supporting confirmation dialogs (Yes/No)
     /// and informational modals (single OK button) with smooth fade and scale transitions.
-    /// Designed for <c>popup.png</c> panels and <c>Yes_No_Btn</c> buttons.
     /// </summary>
     [DisallowMultipleComponent]
     public sealed class PopupController : MonoBehaviour
@@ -50,6 +49,8 @@ namespace SlotMachine.UI
 
         private Vector3 basePanelScale = Vector3.one;
         private bool baseScaleCached;
+        private Vector2 yesButtonBasePos;
+        private bool yesButtonPosCached;
         private Coroutine animCoroutine;
 
         /// <summary>
@@ -70,6 +71,7 @@ namespace SlotMachine.UI
             }
 
             CacheBaseScale();
+            CacheYesButtonPosition();
 
             if (!IsOpen)
             {
@@ -118,7 +120,14 @@ namespace SlotMachine.UI
 
             if (yesButton != null)
             {
+                CacheYesButtonPosition();
                 yesButton.gameObject.SetActive(true);
+                RectTransform yesRect = yesButton.GetComponent<RectTransform>();
+                if (yesRect != null && yesButtonPosCached)
+                {
+                    yesRect.anchoredPosition = yesButtonBasePos;
+                }
+
                 SetLabel(yesButtonLabel, yesLabel);
                 yesButton.onClick.AddListener(() =>
                 {
@@ -160,7 +169,15 @@ namespace SlotMachine.UI
 
             if (yesButton != null)
             {
+                CacheYesButtonPosition();
                 yesButton.gameObject.SetActive(true);
+                RectTransform yesRect = yesButton.GetComponent<RectTransform>();
+                if (yesRect != null && yesButtonPosCached)
+                {
+                    // Center the sole dismiss button horizontally when the secondary button is hidden.
+                    yesRect.anchoredPosition = new Vector2(0f, yesButtonBasePos.y);
+                }
+
                 SetLabel(yesButtonLabel, closeLabel);
                 yesButton.onClick.AddListener(() =>
                 {
@@ -349,6 +366,21 @@ namespace SlotMachine.UI
 
             basePanelScale = panelTransform != null ? panelTransform.localScale : Vector3.one;
             baseScaleCached = true;
+        }
+
+        private void CacheYesButtonPosition()
+        {
+            if (yesButtonPosCached || yesButton == null)
+            {
+                return;
+            }
+
+            RectTransform yesRect = yesButton.GetComponent<RectTransform>();
+            if (yesRect != null)
+            {
+                yesButtonBasePos = yesRect.anchoredPosition;
+                yesButtonPosCached = true;
+            }
         }
 
         private void SetTexts(string title, string message)
