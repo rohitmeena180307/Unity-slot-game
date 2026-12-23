@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using UnityEngine;
 
 namespace SlotMachine.Core
@@ -17,8 +18,14 @@ namespace SlotMachine.Core
         [Tooltip("Played when a spin begins.")]
         [SerializeField] private AudioClip spinStartClip = null;
 
+        [Tooltip("Played when the cabinet lever is pulled.")]
+        [SerializeField] private AudioClip leverPullClip = null;
+
         [Tooltip("Played each time a reel snaps to a stop.")]
         [SerializeField] private AudioClip reelStopClip = null;
+
+        [Tooltip("Played rhythmically while waiting on the final reel during near-miss anticipation.")]
+        [SerializeField] private AudioClip anticipationClip = null;
 
         [Tooltip("Played on a standard winning spin.")]
         [SerializeField] private AudioClip winClip = null;
@@ -26,8 +33,20 @@ namespace SlotMachine.Core
         [Tooltip("Played on a big win (falls back to winClip if unassigned).")]
         [SerializeField] private AudioClip bigWinClip = null;
 
+        [Tooltip("Played when 2 or more Bonus Scatter symbols unlock Free Spins.")]
+        [SerializeField] private AudioClip bonusClip = null;
+
+        [Tooltip("Played when the progressive mini-jackpot is won.")]
+        [SerializeField] private AudioClip jackpotClip = null;
+
         [Tooltip("Played when UI buttons such as bet or auto-spin controls are pressed.")]
         [SerializeField] private AudioClip buttonClickClip = null;
+
+        [Header("Procedural Fallback")]
+        [Tooltip("When true, synthesizes lightweight retro arcade AudioClips for any unassigned clip slots.")]
+        [SerializeField] private bool useProceduralFallback = true;
+
+        private readonly List<AudioClip> generatedClips = new List<AudioClip>();
 
         /// <summary>
         /// Raised whenever <see cref="IsMuted"/> changes.
@@ -46,10 +65,51 @@ namespace SlotMachine.Core
                 sfxSource = GetComponent<AudioSource>();
             }
 
+            if (useProceduralFallback)
+            {
+                GenerateMissingClips();
+            }
+
             if (sfxSource != null)
             {
                 sfxSource.mute = IsMuted;
             }
+        }
+
+        private void OnDestroy()
+        {
+            // Destroy only clips synthesized at runtime; never touch imported asset clips.
+            for (int i = 0; i < generatedClips.Count; i++)
+            {
+                if (generatedClips[i] != null)
+                {
+                    Destroy(generatedClips[i]);
+                }
+            }
+
+            generatedClips.Clear();
+        }
+
+        /// <summary>
+        /// Explicitly sets mute state (for example, when restoring saved preferences)
+        /// and raises <see cref="OnMuteChanged"/> if the state changed.
+        /// </summary>
+        /// <param name="muted"><c>true</c> to mute SFX; <c>false</c> to unmute.</param>
+        public void SetMuted(bool muted)
+        {
+            if (IsMuted == muted)
+            {
+                return;
+            }
+
+            IsMuted = muted;
+
+            if (sfxSource != null)
+            {
+                sfxSource.mute = IsMuted;
+            }
+
+            OnMuteChanged?.Invoke(IsMuted);
         }
 
         /// <summary>
@@ -76,11 +136,27 @@ namespace SlotMachine.Core
         }
 
         /// <summary>
+        /// Plays the cabinet lever-pull sound effect if assigned and unmuted.
+        /// </summary>
+        public void PlayLeverPull()
+        {
+            PlayOneShotSafe(leverPullClip);
+        }
+
+        /// <summary>
         /// Plays the reel-stop sound effect if assigned and unmuted.
         /// </summary>
         public void PlayReelStop()
         {
             PlayOneShotSafe(reelStopClip);
+        }
+
+        /// <summary>
+        /// Plays the anticipation tick sound effect if assigned and unmuted.
+        /// </summary>
+        public void PlayAnticipationTick()
+        {
+            PlayOneShotSafe(anticipationClip);
         }
 
         /// <summary>
@@ -94,11 +170,59 @@ namespace SlotMachine.Core
         }
 
         /// <summary>
+        /// Plays the bonus free-spins unlock sound effect if assigned and unmuted.
+        /// </summary>
+        public void PlayBonusUnlock()
+        {
+            AudioClip clip = bonusClip != null ? bonusClip : winClip;
+            PlayOneShotSafe(clip);
+        }
+
+        /// <summary>
+        /// Plays the progressive mini-jackpot fanfare if assigned and unmuted.
+        /// </summary>
+        public void PlayJackpot()
+        {
+            AudioClip clip = jackpotClip != null ? jackpotClip : (bigWinClip != null ? bigWinClip : winClip);
+            PlayOneShotSafe(clip);
+        }
+
+        /// <summary>
         /// Plays the UI button-click sound effect if assigned and unmuted.
         /// </summary>
         public void PlayButtonClick()
         {
             PlayOneShotSafe(buttonClickClip);
+        }
+
+        private void GenerateMissingClips()
+        {
+            ProceduralSfxGenerator generator = new ProceduralSfxGenerator();
+            spinStartClip = EnsureClip(spinStartClip, generator.CreateSpinStartClip);
+            leverPullClip = EnsureClip(leverPullClip, generator.CreateLeverPullClip);
+            reelStopClip = EnsureClip(reelStopClip, generator.CreateReelStopClip);
+            anticipationClip = EnsureClip(anticipationClip, generator.CreateAnticipationTickClip);
+            winClip = EnsureClip(winClip, generator.CreateWinClip);
+            bigWinClip = EnsureClip(bigWinClip, generator.CreateBigWinClip);
+            bonusClip = EnsureClip(bonusClip, generator.CreateBonusUnlockClip);
+            jackpotClip = EnsureClip(jackpotClip, generator.CreateJackpotClip);
+            buttonClickClip = EnsureClip(buttonClickClip, generator.CreateButtonClickClip);
+        }
+
+        private AudioClip EnsureClip(AudioClip existing, Func<AudioClip> factory)
+        {
+            if (existing != null)
+            {
+                return existing;
+            }
+
+            AudioClip created = factory();
+            if (created != null)
+            {
+                generatedClips.Add(created);
+            }
+
+            return created;
         }
 
         private void PlayOneShotSafe(AudioClip clip)
