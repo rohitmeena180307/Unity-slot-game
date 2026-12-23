@@ -62,12 +62,72 @@ namespace SlotMachine.Core
         [Min(1)]
         [SerializeField] private int bigWinMultiplierThreshold = 20;
 
+        [Header("Partial Pay Rules")]
+        [Tooltip("When true, awards partial payouts for 2 Cherries anywhere or 1 Cherry on Reel 0.")]
+        [SerializeField] private bool enableCherryPartialPay = false;
+
+        [Tooltip("Bet multiplier paid for 2 Cherries without a full 3-of-a-kind match.")]
+        [Min(0f)]
+        [SerializeField] private float twoCherryMultiplier = 0f;
+
+        [Tooltip("Bet multiplier paid for 1 Cherry landing on Reel 0 without a higher match (0 disables).")]
+        [Min(0f)]
+        [SerializeField] private float oneCherryLeftReelMultiplier = 0f;
+
+        [Header("Near-Miss Anticipation")]
+        [Tooltip("When true, extends final reel spin with ticking suspense based strictly on Reels 0 & 1.")]
+        [SerializeField] private bool enableAnticipation = true;
+
+        [Tooltip("When true, Cherry + Cherry and Wild + Cherry pairs trigger a light 1.5s tease.")]
+        [SerializeField] private bool includeCherryAnticipation = true;
+
+        [Tooltip("Anticipation seconds for Cherry + Cherry or Wild + Cherry pairs.")]
+        [Min(0f)]
+        [SerializeField] private float cherryAnticipationDuration = 1.5f;
+
+        [Tooltip("Anticipation seconds for Bell + Bell or Wild + Bell pairs.")]
+        [Min(0f)]
+        [SerializeField] private float bellAnticipationDuration = 1.8f;
+
+        [Tooltip("Anticipation seconds for Wild + Triple BAR pairs.")]
+        [Min(0f)]
+        [SerializeField] private float wildBarAnticipationDuration = 2.2f;
+
+        [Tooltip("Anticipation seconds for Triple BAR + Triple BAR pairs (Free Spins tease).")]
+        [Min(0f)]
+        [SerializeField] private float barPairAnticipationDuration = 2.5f;
+
+        [Tooltip("Anticipation seconds for Lucky 7 + Lucky 7 pairs (Jackpot tease).")]
+        [Min(0f)]
+        [SerializeField] private float jackpotAnticipationDuration = 3.0f;
+
+        [Tooltip("Base seconds between anticipation tick sound effects (scaled faster at higher intensity).")]
+        [Min(0.05f)]
+        [SerializeField] private float anticipationTickInterval = 0.14f;
+
+        [Header("Progressive Mini-Jackpot")]
+        [Tooltip("Baseline seed pool value restored after a jackpot win or progress reset.")]
+        [Min(0)]
+        [SerializeField] private int jackpotSeed = 5000;
+
+        [Tooltip("Fraction of each paid bet contributed to the progressive mini-jackpot pool (e.g., 0.05 = 5%).")]
+        [Range(0f, 0.5f)]
+        [SerializeField] private float jackpotContributionRate = 0.05f;
+
+        [Header("Persistence")]
+        [Tooltip("When true, persists balance, bet step, jackpot pool, mute state, and stats in PlayerPrefs.")]
+        [SerializeField] private bool enableSavePersistence = true;
+
         private IRngProvider rng;
         private CurrencyManager currencyManager;
         private PayoutEvaluator payoutEvaluator;
+        private JackpotTracker jackpotTracker;
+        private SessionStatsTracker sessionStats;
+        private GameSaveService saveService;
 
         private bool isInitialized;
         private bool isPopupOpen;
+        private bool skipAnticipationRequested;
         private Coroutine spinSequenceCoroutine;
         private Coroutine autoSpinCoroutine;
 
@@ -106,6 +166,31 @@ namespace SlotMachine.Core
         /// and no free spins remain.
         /// </summary>
         public event Action OnInsufficientFunds;
+
+        /// <summary>
+        /// Raised whenever the displayed integer <see cref="JackpotPool"/> changes.
+        /// </summary>
+        public event Action<int> OnJackpotChanged;
+
+        /// <summary>
+        /// Raised when near-miss anticipation starts (<c>true</c>) or ends (<c>false</c>) on Reel 2.
+        /// </summary>
+        public event Action<bool> OnAnticipationChanged;
+
+        /// <summary>
+        /// Raised alongside <see cref="OnAnticipationChanged"/> with normalized tease intensity [0..1].
+        /// </summary>
+        public event Action<bool, float> OnAnticipationStateChanged;
+
+        /// <summary>
+        /// Raised when the progressive mini-jackpot is won, supplying the claimed jackpot credits.
+        /// </summary>
+        public event Action<int> OnJackpotWon;
+
+        /// <summary>
+        /// Raised after <see cref="OnSpinEvaluated"/> on Jackpot, Bonus Unlock, or Big Win spins.
+        /// </summary>
+        public event Action<SpinResult> OnCelebrationTriggered;
 
         /// <summary>
         /// Gets the current state of the slot machine state machine.
@@ -149,6 +234,51 @@ namespace SlotMachine.Core
         /// </summary>
         public bool CanDecreaseBet => currencyManager != null && currencyManager.CanDecreaseBet;
 
+        /// <summary>
+        /// Gets the current progressive mini-jackpot pool payout value.
+        /// </summary>
+        public int JackpotPool => jackpotTracker != null ? jackpotTracker.CurrentPool : jackpotSeed;
+
+        /// <summary>
+        /// Gets the live session statistics and recent-history tracker.
+        /// </summary>
+        public SessionStatsTracker SessionStats => sessionStats;
+
+        /// <summary>
+        /// Gets a value indicating whether near-miss anticipation suspense is currently active.
+        /// </summary>
+        public bool IsAnticipationActive { get; private set; }
+
+        /// <summary>
+        /// Gets the normalized intensity [0..1] of the currently active anticipation tease.
+        /// </summary>
+        public float CurrentAnticipationIntensity { get; private set; }
+
+        /// <summary>
+        /// Gets the configured payout-to-bet multiplier threshold for big-win celebrations.
+        /// </summary>
+        public int BigWinMultiplierThreshold => bigWinMultiplierThreshold;
+
+        /// <summary>
+        /// Gets a value indicating whether Cherry partial-pay payouts are enabled.
+        /// </summary>
+        public bool EnableCherryPartialPay => enableCherryPartialPay;
+
+        /// <summary>
+        /// Gets the configured bet multiplier for 2 Cherries partial pay.
+        /// </summary>
+        public float TwoCherryMultiplier => twoCherryMultiplier;
+
+        /// <summary>
+        /// Gets the configured bet multiplier for 1 Cherry on Reel 0 partial pay.
+        /// </summary>
+        public float OneCherryLeftReelMultiplier => oneCherryLeftReelMultiplier;
+
+        /// <summary>
+        /// Gets the percentage (0..100) of the progressive jackpot pool won at <see cref="CurrentBet"/>.
+        /// </summary>
+        public float CurrentJackpotSharePercent => GetJackpotShare(CurrentBet) * 100f;
+
         private void OnValidate()
         {
             if (startingCredits < 0)
@@ -180,6 +310,51 @@ namespace SlotMachine.Core
             {
                 bigWinMultiplierThreshold = 1;
             }
+
+            if (twoCherryMultiplier < 0f)
+            {
+                twoCherryMultiplier = 0f;
+            }
+
+            if (oneCherryLeftReelMultiplier < 0f)
+            {
+                oneCherryLeftReelMultiplier = 0f;
+            }
+
+            if (cherryAnticipationDuration < 0f)
+            {
+                cherryAnticipationDuration = 0f;
+            }
+
+            if (bellAnticipationDuration < 0f)
+            {
+                bellAnticipationDuration = 0f;
+            }
+
+            if (wildBarAnticipationDuration < 0f)
+            {
+                wildBarAnticipationDuration = 0f;
+            }
+
+            if (barPairAnticipationDuration < 0f)
+            {
+                barPairAnticipationDuration = 0f;
+            }
+
+            if (jackpotAnticipationDuration < 0f)
+            {
+                jackpotAnticipationDuration = 0f;
+            }
+
+            if (anticipationTickInterval < 0.05f)
+            {
+                anticipationTickInterval = 0.05f;
+            }
+
+            if (jackpotSeed < 0)
+            {
+                jackpotSeed = 0;
+            }
         }
 
         private void Start()
@@ -191,6 +366,7 @@ namespace SlotMachine.Core
         {
             StopSpinSequence();
             StopAutoSpinDelay();
+            SetAnticipationActive(false);
         }
 
         private void OnDestroy()
@@ -199,6 +375,16 @@ namespace SlotMachine.Core
             {
                 currencyManager.OnBalanceChanged -= HandleBalanceChanged;
                 currencyManager.OnBetChanged -= HandleBetChanged;
+            }
+
+            if (jackpotTracker != null)
+            {
+                jackpotTracker.OnJackpotChanged -= HandleJackpotChanged;
+            }
+
+            if (audioManager != null)
+            {
+                audioManager.OnMuteChanged -= HandleMuteChanged;
             }
         }
 
@@ -218,8 +404,10 @@ namespace SlotMachine.Core
             StopAutoSpinDelay();
 
             int wageredBet = currencyManager.CurrentBet;
+            bool usedFreeSpin = false;
             if (FreeSpinsRemaining > 0)
             {
+                usedFreeSpin = true;
                 FreeSpinsRemaining--;
                 OnFreeSpinsChanged?.Invoke(FreeSpinsRemaining);
             }
@@ -228,6 +416,11 @@ namespace SlotMachine.Core
                 SetAutoSpin(false);
                 OnInsufficientFunds?.Invoke();
                 return;
+            }
+            else if (jackpotTracker != null)
+            {
+                // Contribute only paid bets (free spins do not grow the progressive pool).
+                jackpotTracker.Contribute(wageredBet);
             }
 
             // State transition: Idle -> Spinning.
@@ -249,6 +442,7 @@ namespace SlotMachine.Core
 
             if (audioManager != null)
             {
+                audioManager.PlayLeverPull();
                 audioManager.PlaySpinStart();
             }
 
@@ -257,7 +451,7 @@ namespace SlotMachine.Core
                 reels[i].StartSpin();
             }
 
-            spinSequenceCoroutine = StartCoroutine(SpinSequenceRoutine(targetSymbols, wageredBet));
+            spinSequenceCoroutine = StartCoroutine(SpinSequenceRoutine(targetSymbols, wageredBet, usedFreeSpin));
         }
 
         /// <summary>
@@ -276,6 +470,7 @@ namespace SlotMachine.Core
             }
 
             currencyManager.IncreaseBet();
+            SaveCurrentState();
         }
 
         /// <summary>
@@ -294,6 +489,7 @@ namespace SlotMachine.Core
             }
 
             currencyManager.DecreaseBet();
+            SaveCurrentState();
         }
 
         /// <summary>
@@ -373,6 +569,40 @@ namespace SlotMachine.Core
             }
 
             currencyManager.RefillCredits(amount);
+            SaveCurrentState();
+        }
+
+        /// <summary>
+        /// Resets balance, bet step, free spins, progressive jackpot pool, session stats,
+        /// and clears persisted save data.
+        /// </summary>
+        public void ResetProgress()
+        {
+            if (!isInitialized)
+            {
+                return;
+            }
+
+            StopAutoSpinDelay();
+            SetAutoSpin(false);
+            SetAnticipationActive(false);
+
+            if (FreeSpinsRemaining != 0)
+            {
+                FreeSpinsRemaining = 0;
+                OnFreeSpinsChanged?.Invoke(FreeSpinsRemaining);
+            }
+
+            for (int i = 0; i < reels.Count; i++)
+            {
+                reels[i].HighlightCenterSymbol(false);
+            }
+
+            currencyManager.SetBalance(startingCredits);
+            currencyManager.SetBetIndex(0);
+            jackpotTracker.ResetPool();
+            sessionStats.ResetStats();
+            saveService.ClearSave();
         }
 
         private void InitializeSystems()
@@ -390,11 +620,40 @@ namespace SlotMachine.Core
 
             rng = new CryptoRngProvider();
             payoutEvaluator = new PayoutEvaluator();
+            jackpotTracker = new JackpotTracker(jackpotSeed, jackpotContributionRate);
+            sessionStats = new SessionStatsTracker();
+            saveService = new GameSaveService();
 
             IReadOnlyList<int> configuredSteps = betSteps != null && betSteps.Length > 0 ? betSteps : null;
             currencyManager = new CurrencyManager(startingCredits, configuredSteps, 0);
             currencyManager.OnBalanceChanged += HandleBalanceChanged;
             currencyManager.OnBetChanged += HandleBetChanged;
+            jackpotTracker.OnJackpotChanged += HandleJackpotChanged;
+
+            if (enableSavePersistence && saveService.TryLoad(out SaveData saved))
+            {
+                currencyManager.SetBalance(Mathf.Max(0, saved.Balance));
+                currencyManager.SetBetIndex(saved.BetIndex);
+                jackpotTracker.RestorePool(saved.JackpotPool);
+                sessionStats.RestoreTotals(
+                    saved.TotalSpins,
+                    saved.TotalWins,
+                    saved.BiggestWin,
+                    saved.TotalWagered,
+                    saved.TotalReturned,
+                    saved.BestWinStreak,
+                    saved.TotalPartialPays);
+
+                if (audioManager != null)
+                {
+                    audioManager.SetMuted(saved.IsMuted);
+                }
+            }
+
+            if (audioManager != null)
+            {
+                audioManager.OnMuteChanged += HandleMuteChanged;
+            }
 
             for (int i = 0; i < reels.Count; i++)
             {
@@ -406,6 +665,8 @@ namespace SlotMachine.Core
             // Emit initial values so listeners subscribed in OnEnable() synchronize immediately.
             OnBalanceChanged?.Invoke(Balance);
             OnBetChanged?.Invoke(CurrentBet);
+            OnJackpotChanged?.Invoke(JackpotPool);
+            OnAnticipationChanged?.Invoke(false);
             OnFreeSpinsChanged?.Invoke(FreeSpinsRemaining);
             OnAutoSpinChanged?.Invoke(IsAutoSpinActive);
             OnStateChanged?.Invoke(CurrentState);
@@ -446,19 +707,84 @@ namespace SlotMachine.Core
             return true;
         }
 
-        private IEnumerator SpinSequenceRoutine(SymbolData[] targetSymbols, int wageredBet)
+        /// <summary>
+        /// Requests an immediate end to the extra anticipation wait on Reel 3 so it stops cleanly
+        /// on its already predetermined RNG outcome (no outcome change).
+        /// </summary>
+        public void RequestSkipAnticipation()
         {
+            if (IsAnticipationActive)
+            {
+                skipAnticipationRequested = true;
+            }
+        }
+
+        /// <summary>
+        /// Computes tiered Reel 3 anticipation duration and normalized intensity [0.35..1.0]
+        /// strictly from Reels 0 and 1. Never inspects Reel 2 to preserve strict RNG fairness.
+        /// </summary>
+        /// <param name="r0">Predetermined symbol on Reel 0.</param>
+        /// <param name="r1">Predetermined symbol on Reel 1.</param>
+        /// <param name="intensity">Output visual/audio urgency in [0.35..1.0], or 0 when inactive.</param>
+        /// <returns>Extra suspense wait in seconds, or 0 for a normal stop.</returns>
+        public float GetAnticipationDuration(SymbolData r0, SymbolData r1, out float intensity)
+        {
+            intensity = 0f;
+            if (!enableAnticipation || r0 == null || r1 == null || !AreSameSymbol(r0, r1))
+            {
+                return 0f;
+            }
+
+            // Priority 1: Lucky 7 + Lucky 7 (Jackpot tease)
+            if (r0.IsWild || string.Equals(r0.SymbolId, "sym_lucky7", StringComparison.OrdinalIgnoreCase))
+            {
+                intensity = 1.0f;
+                return jackpotAnticipationDuration;
+            }
+
+            // Priority 2: Triple BAR + Triple BAR (Free Spins tease)
+            if (r0.IsBonusScatter)
+            {
+                intensity = 0.85f;
+                return barPairAnticipationDuration;
+            }
+
+            if (IsCherrySymbol(r0))
+            {
+                if (!includeCherryAnticipation)
+                {
+                    return 0f;
+                }
+
+                intensity = 0.35f;
+                return cherryAnticipationDuration;
+            }
+
+            intensity = 0.55f;
+            return bellAnticipationDuration;
+        }
+
+        private IEnumerator SpinSequenceRoutine(SymbolData[] targetSymbols, int wageredBet, bool usedFreeSpin)
+        {
+            skipAnticipationRequested = false;
+
             if (initialSpinDuration > 0f)
             {
                 yield return new WaitForSeconds(initialSpinDuration);
             }
 
-            // Staggered stop synchronization:
-            // Kick off StopOnSymbol left-to-right spaced by reelStopStagger seconds.
-            // Each reel signals completion via the callback counter so we wait until the
-            // very last reel finishes decelerating and snapping before evaluating wins.
+            // CRITICAL FAIRNESS RULE: Derive anticipation duration strictly from Reel 0 & Reel 1 only.
+            // targetSymbols[2] is NEVER inspected here, so Reel 3 misses normally according to RNG weights.
+            float anticipationIntensity = 0f;
+            float anticipationDuration = reels.Count >= 3
+                ? GetAnticipationDuration(targetSymbols[0], targetSymbols[1], out anticipationIntensity)
+                : 0f;
+            float clampedIntensity = anticipationDuration > 0f ? anticipationIntensity : 0f;
+            bool triggerAnticipation = anticipationDuration > 0f;
+
+            // Staggered stop synchronization: stop Reel 0 and Reel 1 first.
             int stoppedCount = 0;
-            for (int i = 0; i < reels.Count; i++)
+            for (int i = 0; i < reels.Count - 1; i++)
             {
                 int reelIndex = i;
                 reels[reelIndex].StopOnSymbol(targetSymbols[reelIndex], () =>
@@ -470,21 +796,88 @@ namespace SlotMachine.Core
                     }
                 });
 
-                if (i < reels.Count - 1 && reelStopStagger > 0f)
+                if (reelStopStagger > 0f)
                 {
                     yield return new WaitForSeconds(reelStopStagger);
                 }
             }
+
+            if (triggerAnticipation)
+            {
+                // Wait until Reels 0 and 1 have physically locked in so suspense aligns with the visible pair.
+                while (stoppedCount < reels.Count - 1)
+                {
+                    yield return null;
+                }
+
+                skipAnticipationRequested = false;
+                SetAnticipationActive(true, clampedIntensity);
+
+                // Scale tick interval faster as tease intensity climbs (1.2x slower for Cherry -> 0.65x faster for Jackpot).
+                float tickInterval = Mathf.Max(
+                    0.05f,
+                    Mathf.Lerp(anticipationTickInterval * 1.2f, anticipationTickInterval * 0.65f, clampedIntensity));
+
+                float elapsed = 0f;
+                float tickTimer = 0f;
+                while (elapsed < anticipationDuration && !skipAnticipationRequested)
+                {
+                    if (tickTimer <= 0f)
+                    {
+                        if (audioManager != null)
+                        {
+                            audioManager.PlayAnticipationTick();
+                        }
+
+                        tickTimer = tickInterval;
+                    }
+
+                    float dt = Time.deltaTime;
+                    elapsed += dt;
+                    tickTimer -= dt;
+                    yield return null;
+                }
+
+                skipAnticipationRequested = false;
+            }
+
+            int lastIndex = reels.Count - 1;
+            reels[lastIndex].StopOnSymbol(targetSymbols[lastIndex], () =>
+            {
+                stoppedCount++;
+                SetAnticipationActive(false);
+                if (audioManager != null)
+                {
+                    audioManager.PlayReelStop();
+                }
+            });
 
             while (stoppedCount < reels.Count)
             {
                 yield return null;
             }
 
+            SetAnticipationActive(false);
+
             // State transition: Spinning -> Evaluating.
             SetState(GameState.Evaluating);
 
-            SpinResult result = payoutEvaluator.Evaluate(targetSymbols, wageredBet);
+            SpinResult result = payoutEvaluator.Evaluate(
+                targetSymbols,
+                wageredBet,
+                enableCherryPartialPay,
+                twoCherryMultiplier,
+                oneCherryLeftReelMultiplier);
+
+            if (result.IsJackpotWin && jackpotTracker != null)
+            {
+                float payoutShare = GetJackpotShare(wageredBet);
+                int jackpotPayout = jackpotTracker.ClaimJackpot(payoutShare);
+                result = result.WithJackpotPayout(jackpotPayout);
+            }
+
+            bool isBigWin = wageredBet > 0 &&
+                            result.PayoutAmount >= (long)wageredBet * bigWinMultiplierThreshold;
 
             if (result.IsWin)
             {
@@ -494,14 +887,6 @@ namespace SlotMachine.Core
                 {
                     reels[i].HighlightCenterSymbol(true);
                 }
-
-                bool isBigWin = wageredBet > 0 &&
-                                result.PayoutAmount >= (long)wageredBet * bigWinMultiplierThreshold;
-
-                if (audioManager != null)
-                {
-                    audioManager.PlayWin(isBigWin);
-                }
             }
 
             if (result.TriggeredBonus && freeSpinsRewardCount > 0)
@@ -510,11 +895,45 @@ namespace SlotMachine.Core
                 OnFreeSpinsChanged?.Invoke(FreeSpinsRemaining);
             }
 
+            if (audioManager != null)
+            {
+                if (result.IsJackpotWin)
+                {
+                    audioManager.PlayJackpot();
+                }
+                else if (result.TriggeredBonus)
+                {
+                    audioManager.PlayBonusUnlock();
+                }
+                else if (result.IsWin)
+                {
+                    audioManager.PlayWin(isBigWin);
+                }
+            }
+
+            if (result.IsJackpotWin)
+            {
+                OnJackpotWon?.Invoke(result.JackpotPayout);
+            }
+
+            if (sessionStats != null)
+            {
+                sessionStats.RecordSpin(usedFreeSpin ? 0 : wageredBet, result);
+            }
+
+            SaveCurrentState();
+
             OnSpinEvaluated?.Invoke(result);
+
+            if (result.IsJackpotWin || result.TriggeredBonus || isBigWin)
+            {
+                OnCelebrationTriggered?.Invoke(result);
+            }
+
             spinSequenceCoroutine = null;
 
-            // Check isPopupOpen AFTER OnSpinEvaluated in case a UI listener opened a popup
-            // (for example, an Out-of-Credits refill dialog) in response to the result.
+            // Check isPopupOpen AFTER both OnSpinEvaluated and OnCelebrationTriggered in case
+            // a UI listener opened a celebration or Out-of-Credits popup and needs auto-spin paused.
             if (isPopupOpen)
             {
                 SetAutoSpin(false);
@@ -602,6 +1021,99 @@ namespace SlotMachine.Core
         private void HandleBetChanged(int newBet)
         {
             OnBetChanged?.Invoke(newBet);
+        }
+
+        private void HandleJackpotChanged(int newPool)
+        {
+            OnJackpotChanged?.Invoke(newPool);
+        }
+
+        private void HandleMuteChanged(bool isMuted)
+        {
+            SaveCurrentState();
+        }
+
+        private void SetAnticipationActive(bool active, float intensity = 0f)
+        {
+            float resolvedIntensity = active ? Mathf.Clamp01(intensity) : 0f;
+            if (IsAnticipationActive == active && Mathf.Approximately(CurrentAnticipationIntensity, resolvedIntensity))
+            {
+                return;
+            }
+
+            IsAnticipationActive = active;
+            CurrentAnticipationIntensity = resolvedIntensity;
+            OnAnticipationChanged?.Invoke(IsAnticipationActive);
+            OnAnticipationStateChanged?.Invoke(IsAnticipationActive, CurrentAnticipationIntensity);
+        }
+
+        private float GetJackpotShare(int betAmount)
+        {
+            int maxBet = 1;
+            if (betSteps != null && betSteps.Length > 0)
+            {
+                for (int i = 0; i < betSteps.Length; i++)
+                {
+                    if (betSteps[i] > maxBet)
+                    {
+                        maxBet = betSteps[i];
+                    }
+                }
+            }
+
+            return Mathf.Clamp01((float)Math.Max(0, betAmount) / maxBet);
+        }
+
+        private static bool AreSameSymbol(SymbolData first, SymbolData second)
+        {
+            if (ReferenceEquals(first, second))
+            {
+                return true;
+            }
+
+            if (!string.IsNullOrEmpty(first.SymbolId) && !string.IsNullOrEmpty(second.SymbolId))
+            {
+                return string.Equals(first.SymbolId, second.SymbolId, StringComparison.Ordinal);
+            }
+
+            return false;
+        }
+
+        private static bool IsCherrySymbol(SymbolData symbol)
+        {
+            if (!string.IsNullOrEmpty(symbol.SymbolId) &&
+                string.Equals(symbol.SymbolId, "sym_cherry", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            return !string.IsNullOrEmpty(symbol.DisplayName) &&
+                   symbol.DisplayName.IndexOf("cherry", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        private void SaveCurrentState()
+        {
+            if (!enableSavePersistence || !isInitialized || saveService == null)
+            {
+                return;
+            }
+
+            SaveData snapshot = new SaveData
+            {
+                Balance = currencyManager != null ? currencyManager.Balance : startingCredits,
+                BetIndex = currencyManager != null ? currencyManager.CurrentBetIndex : 0,
+                JackpotPool = jackpotTracker != null ? jackpotTracker.RawPool : jackpotSeed,
+                IsMuted = audioManager != null && audioManager.IsMuted,
+                TotalSpins = sessionStats != null ? sessionStats.TotalSpins : 0,
+                TotalWins = sessionStats != null ? sessionStats.TotalWins : 0,
+                TotalPartialPays = sessionStats != null ? sessionStats.TotalPartialPays : 0,
+                BiggestWin = sessionStats != null ? sessionStats.BiggestWin : 0,
+                TotalWagered = sessionStats != null ? sessionStats.TotalWagered : 0L,
+                TotalReturned = sessionStats != null ? sessionStats.TotalReturned : 0L,
+                BestWinStreak = sessionStats != null ? sessionStats.BestWinStreak : 0
+            };
+
+            saveService.Save(snapshot);
         }
     }
 }
