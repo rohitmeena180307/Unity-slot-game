@@ -30,6 +30,11 @@ namespace SlotMachine.Economy
         public int Balance { get; private set; }
 
         /// <summary>
+        /// Gets the zero-based index of the currently selected bet step.
+        /// </summary>
+        public int CurrentBetIndex => currentBetIndex;
+
+        /// <summary>
         /// Gets the currently selected wager amount per spin.
         /// </summary>
         public int CurrentBet => betSteps[currentBetIndex];
@@ -210,6 +215,36 @@ namespace SlotMachine.Economy
             }
 
             AddCredits(amount);
+        }
+
+        /// <summary>
+        /// Directly assigns <see cref="Balance"/> (clamped to &gt;= 0) for save restoration or progress reset.
+        /// </summary>
+        public void SetBalance(int amount)
+        {
+            int clamped = Math.Max(0, amount);
+            if (Balance == clamped)
+            {
+                return;
+            }
+
+            Balance = clamped;
+            OnBalanceChanged?.Invoke(Balance);
+        }
+
+        /// <summary>
+        /// Directly assigns the active bet step index (clamped to valid bounds) for save restoration or reset.
+        /// </summary>
+        public void SetBetIndex(int index)
+        {
+            int clamped = Math.Max(0, Math.Min(index, betSteps.Length - 1));
+            if (currentBetIndex == clamped)
+            {
+                return;
+            }
+
+            currentBetIndex = clamped;
+            OnBetChanged?.Invoke(CurrentBet);
         }
     }
 }
